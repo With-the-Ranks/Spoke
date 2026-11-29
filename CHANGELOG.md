@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [11.3.0](https://github.com/With-the-Ranks/spoke/compare/v11.3.0-rc.0...v11.3.0) (2026-11-29)
+
+
+### Features
+
+* **cost estimate:** use clearer default state ([#276](https://github.com/With-the-Ranks/spoke/issues/276)) ([e8b4624](https://github.com/With-the-Ranks/spoke/commit/e8b46242dd908294f2ecad3cede5ec5d632166b6))
+
+
+### Bug Fixes
+
+* **cost estimate:** calculate estimates when msg created ([#278](https://github.com/With-the-Ranks/spoke/issues/278)) ([e4573c5](https://github.com/With-the-Ranks/spoke/commit/e4573c54df72cf9a505e57ad739204c05ceadf4f))
+* update event handler for stale replies change ([#279](https://github.com/With-the-Ranks/spoke/issues/279)) ([43ea008](https://github.com/With-the-Ranks/spoke/commit/43ea008da95fcd2e1f4fd9685ba878096d7f1244))
+
 ## [11.3.0-rc.0](https://github.com/With-the-Ranks/spoke/compare/v11.2.0...v11.3.0-rc.0) (2026-09-18)
 
 
