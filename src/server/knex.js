@@ -1,5 +1,10 @@
 const { config } = require("../config");
-const logger = require("../logger").default;
+// The knex CLI loads this file with plain Node, which resolves the CommonJS
+// src/logger.js (no .default); the app runs through Babel and gets the ESM
+// default export of src/logger.ts. Support both.
+const loggerModule = require("../logger");
+
+const logger = loggerModule.default || loggerModule;
 
 // Define a Knex connection. Currently, this is used only to instantiate the
 // rethink-knex-adapter's connection. In the future, if the adapter is

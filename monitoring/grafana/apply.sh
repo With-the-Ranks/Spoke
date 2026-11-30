@@ -71,6 +71,13 @@ print(prom['uid'])
 ")
 echo "   Prometheus datasource UID: $PROMETHEUS_DS_UID"
 
+# Render rules now so a YAML or dependency problem fails before anything
+# in Grafana is changed.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+RENDERED_RULES=$(python3 "$SCRIPT_DIR/render-rules.py" \
+  "$SCRIPT_DIR/alert-rules.yaml" "$PROMETHEUS_DS_UID")
+
 # ---------------------------------------------------------------------------
 # 3. Contact points
 # ---------------------------------------------------------------------------
@@ -170,16 +177,15 @@ echo "   ✓ notification policy"
 # ---------------------------------------------------------------------------
 # 5. Alert rules
 #
-# Each group is posted to /api/ruler/grafana/api/v1/rules/{folderUID}.
-# Posting a group replaces it entirely, making this idempotent.
+# Rendered from alert-rules.yaml (the single source of truth) by
+# render-rules.py. Each group is posted to
+# /api/ruler/grafana/api/v1/rules/{folderUID}. Posting a group replaces it
+# entirely, so rules removed from the YAML are removed from Grafana.
 # ---------------------------------------------------------------------------
 echo "→ Applying alert rules..."
 
-rule() {
-  # Usage: rule <group-name> <JSON-body>
-  local group="$1"
-  local body="$2"
-  local http_status response
+while IFS= read -r body; do
+  group=$(echo "$body" | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")
   # Capture body + status without --fail so we can surface the API error.
   response=$(curl --silent \
     -X POST \
@@ -192,305 +198,9 @@ rule() {
   if [ "$http_status" -ge 400 ]; then
     echo "   ✗ $group → HTTP $http_status"
     echo "$response" | sed '$d'
-    return 1
+    exit 1
   fi
   echo "   ✓ $group"
-}
+done <<< "$RENDERED_RULES"
 
-# --- HTTP ---
-rule "spoke-http" "$(cat <<JSON
-{
-  "name": "spoke-http",
-  "interval": "1m",
-  "rules": [
-    {
-      "grafana_alert": {
-        "uid": "spoke-http-5xx",
-        "title": "HTTP 5xx Error Rate High",
-        "condition": "B",
-        "no_data_state": "OK",
-        "exec_err_state": "OK",
-        "missing_series_evals_to_resolve": 1,
-        "data": [
-          {
-            "refId": "A",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "$PROMETHEUS_DS_UID",
-            "model": {
-              "expr": "sum(rate(http_requests_total{status_code=~\"5..\"}[5m])) / sum(rate(http_requests_total[5m]))",
-              "instant": true,
-              "refId": "A"
-            }
-          },
-          {
-            "refId": "B",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "-100",
-            "model": {
-              "type": "threshold",
-              "refId": "B",
-              "expression": "A",
-              "conditions": [
-                {
-                  "evaluator": {"type": "gt", "params": [0.05]},
-                  "operator": {"type": "and"},
-                  "query": {"params": ["A"]},
-                  "reducer": {"type": "last"},
-                  "type": "query"
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "for": "5m",
-      "keep_firing_for": "0s",
-      "labels": {"severity": "critical", "team": "eng"},
-      "annotations": {
-        "summary": "HTTP 5xx error rate above 5%",
-        "description": "The HTTP 5xx error rate is {{ \$values.A.Value | humanizePercentage }} over the last 5 minutes. Investigate application logs and recent deployments."
-      }
-    }
-  ]
-}
-JSON
-)"
-
-# --- GraphQL ---
-rule "spoke-graphql" "$(cat <<JSON
-{
-  "name": "spoke-graphql",
-  "interval": "1m",
-  "rules": [
-    {
-      "grafana_alert": {
-        "uid": "spoke-gql-latency",
-        "title": "GraphQL P95 Latency High",
-        "condition": "B",
-        "no_data_state": "OK",
-        "exec_err_state": "OK",
-        "missing_series_evals_to_resolve": 1,
-        "data": [
-          {
-            "refId": "A",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "$PROMETHEUS_DS_UID",
-            "model": {
-              "expr": "histogram_quantile(0.95, sum(rate(graphql_request_duration_seconds_bucket[5m])) by (le))",
-              "instant": true,
-              "refId": "A"
-            }
-          },
-          {
-            "refId": "B",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "-100",
-            "model": {
-              "type": "threshold",
-              "refId": "B",
-              "expression": "A",
-              "conditions": [
-                {
-                  "evaluator": {"type": "gt", "params": [2]},
-                  "operator": {"type": "and"},
-                  "query": {"params": ["A"]},
-                  "reducer": {"type": "last"},
-                  "type": "query"
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "for": "5m",
-      "keep_firing_for": "0s",
-      "labels": {"severity": "critical", "team": "eng"},
-      "annotations": {
-        "summary": "GraphQL P95 latency above 2 s",
-        "description": "The 95th-percentile GraphQL response time is {{ \$values.A.Value | humanizeDuration }} over the last 5 minutes. Check slow resolvers and database query times."
-      }
-    }
-  ]
-}
-JSON
-)"
-
-# --- SMS ---
-rule "spoke-sms" "$(cat <<JSON
-{
-  "name": "spoke-sms",
-  "interval": "1m",
-  "rules": [
-    {
-      "grafana_alert": {
-        "uid": "spoke-sms-errors",
-        "title": "SMS Send Error Rate High",
-        "condition": "B",
-        "no_data_state": "OK",
-        "exec_err_state": "OK",
-        "missing_series_evals_to_resolve": 1,
-        "data": [
-          {
-            "refId": "A",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "$PROMETHEUS_DS_UID",
-            "model": {
-              "expr": "(sum(rate(spoke_sms_send_total{status=\"error\"}[5m])) / sum(rate(spoke_sms_send_total[5m]))) and sum(rate(spoke_sms_send_total[5m])) > 0.016",
-              "instant": true,
-              "refId": "A"
-            }
-          },
-          {
-            "refId": "B",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "-100",
-            "model": {
-              "type": "threshold",
-              "refId": "B",
-              "expression": "A",
-              "conditions": [
-                {
-                  "evaluator": {"type": "gt", "params": [0.05]},
-                  "operator": {"type": "and"},
-                  "query": {"params": ["A"]},
-                  "reducer": {"type": "last"},
-                  "type": "query"
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "for": "5m",
-      "keep_firing_for": "0s",
-      "labels": {"severity": "critical", "team": "eng"},
-      "annotations": {
-        "summary": "SMS send error rate above 5%",
-        "description": "{{ \$values.A.Value | humanizePercentage }} of SMS sends are failing over the last 5 minutes. Check the Switchboard/Twilio/Nexmo status page and outbound webhook logs."
-      }
-    }
-  ]
-}
-JSON
-)"
-
-# --- Worker ---
-rule "spoke-worker" "$(cat <<JSON
-{
-  "name": "spoke-worker",
-  "interval": "1m",
-  "rules": [
-    {
-      "grafana_alert": {
-        "uid": "spoke-worker-fail",
-        "title": "Graphile Worker Task Failures",
-        "condition": "B",
-        "no_data_state": "OK",
-        "exec_err_state": "OK",
-        "missing_series_evals_to_resolve": 1,
-        "data": [
-          {
-            "refId": "A",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "$PROMETHEUS_DS_UID",
-            "model": {
-              "expr": "sum by (task_identifier) (increase(worker_task_total{status=\"error\"}[5m]))",
-              "instant": true,
-              "refId": "A"
-            }
-          },
-          {
-            "refId": "B",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "-100",
-            "model": {
-              "type": "threshold",
-              "refId": "B",
-              "expression": "A",
-              "conditions": [
-                {
-                  "evaluator": {"type": "gt", "params": [0]},
-                  "operator": {"type": "and"},
-                  "query": {"params": ["A"]},
-                  "reducer": {"type": "last"},
-                  "type": "query"
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "for": "5m",
-      "keep_firing_for": "0s",
-      "labels": {"severity": "warning", "team": "eng"},
-      "annotations": {
-        "summary": "Graphile Worker task failures detected",
-        "description": "Task \"{{ \$labels.task_identifier }}\" has failed {{ \$values.A.Value }} time(s) in the last 5 minutes. Check worker logs and the graphile_worker.jobs table for error details."
-      }
-    }
-  ]
-}
-JSON
-)"
-
-# --- Database ---
-rule "spoke-database" "$(cat <<JSON
-{
-  "name": "spoke-database",
-  "interval": "1m",
-  "rules": [
-    {
-      "grafana_alert": {
-        "uid": "spoke-db-pool",
-        "title": "DB Connection Pool Saturation High",
-        "condition": "B",
-        "no_data_state": "OK",
-        "exec_err_state": "OK",
-        "missing_series_evals_to_resolve": 1,
-        "data": [
-          {
-            "refId": "A",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "$PROMETHEUS_DS_UID",
-            "model": {
-              "expr": "sum by (db) (db_pool_connections{state=\"active\"}) / (sum by (db) (db_pool_connections{state=\"active\"}) + sum by (db) (db_pool_connections{state=\"idle\"}))",
-              "instant": true,
-              "refId": "A"
-            }
-          },
-          {
-            "refId": "B",
-            "relativeTimeRange": {"from": 300, "to": 0},
-            "datasourceUid": "-100",
-            "model": {
-              "type": "threshold",
-              "refId": "B",
-              "expression": "A",
-              "conditions": [
-                {
-                  "evaluator": {"type": "gt", "params": [0.80]},
-                  "operator": {"type": "and"},
-                  "query": {"params": ["A"]},
-                  "reducer": {"type": "last"},
-                  "type": "query"
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "for": "5m",
-      "keep_firing_for": "0s",
-      "labels": {"severity": "critical", "team": "eng"},
-      "annotations": {
-        "summary": "DB connection pool above 80% utilized",
-        "description": "The {{ \$labels.db }} Postgres connection pool is {{ \$values.A.Value | humanizePercentage }} utilized for the last 5 minutes. Consider increasing DB_MAX_POOL or investigating long-running queries."
-      }
-    }
-  ]
-}
-JSON
-)"
-
-echo ""
 echo "✓ All done. Open $BASE/alerting/list to verify."

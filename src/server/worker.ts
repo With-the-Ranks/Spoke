@@ -12,7 +12,13 @@ import { config } from "../config";
 import { sleep } from "../lib";
 import logger from "../logger";
 import pgPool from "./db";
-import { workerTaskDuration, workerTaskTotal } from "./metrics";
+import {
+  workerQueueOldestReadyAgeSeconds,
+  workerQueueReadyJobs,
+  workerTaskDuration,
+  workerTaskExhaustedTotal,
+  workerTaskTotal
+} from "./metrics";
 import {
   assignTexters,
   TASK_IDENTIFIER as assignTextersIdentifier
@@ -69,6 +75,7 @@ import syncSlackTeamMembers from "./tasks/sync-slack-team-members";
 import { trollPatrol, trollPatrolForOrganization } from "./tasks/troll-patrol";
 import updateOrgMessageUsage from "./tasks/update-org-message-usage";
 import { wrapProgressTask, wrapProgressTaskList } from "./tasks/utils";
+import { errToObj } from "./utils";
 
 const logFactory: LogFunctionFactory = (scope) => (level, message, meta) =>
   logger.log({ level, message, ...meta, ...scope });
@@ -100,6 +107,11 @@ const withMetrics = (taskIdentifier: string, task: Task): Task => async (
       durationSeconds
     );
     workerTaskTotal.inc({ task_identifier: taskIdentifier, status: "error" });
+    // graphile-worker increments attempts when it locks the job, so this is
+    // the final attempt when attempts has reached max_attempts.
+    if (helpers.job.attempts >= helpers.job.max_attempts) {
+      workerTaskExhaustedTotal.inc({ task_identifier: taskIdentifier });
+    }
     logger.warn("Worker task failed", {
       ...logCtx,
       elapsedMs: durationSeconds * 1000,
@@ -111,6 +123,54 @@ const withMetrics = (taskIdentifier: string, task: Task): Task => async (
 };
 
 const graphileLogger = new Logger(logFactory);
+
+const QUEUE_METRICS_INTERVAL_MS = 30_000;
+
+/**
+ * Poll graphile_worker.jobs for jobs that are due but not yet locked. A growing
+ * backlog (or an old oldest-ready job) means workers can't keep up, e.g. when
+ * an organization suddenly queues a large send.
+ */
+const pollQueueMetrics = async () => {
+  try {
+    const { rows } = await pgPool.query<{
+      task_identifier: string;
+      ready: number;
+      oldest_age_seconds: number;
+    }>(`
+      select
+        task_identifier,
+        count(*)::int as ready,
+        extract(epoch from now() - min(run_at))::float as oldest_age_seconds
+      from graphile_worker.jobs
+      where run_at <= now()
+        and locked_at is null
+        and attempts < max_attempts
+      group by task_identifier
+    `);
+    // Reset so drained queues report nothing rather than a stale value.
+    workerQueueReadyJobs.reset();
+    workerQueueOldestReadyAgeSeconds.reset();
+    for (const row of rows) {
+      const labels = { task_identifier: row.task_identifier };
+      workerQueueReadyJobs.set(labels, row.ready);
+      workerQueueOldestReadyAgeSeconds.set(labels, row.oldest_age_seconds);
+    }
+  } catch (err) {
+    logger.warn("Failed to poll worker queue metrics", errToObj(err));
+  }
+};
+
+let queueMetricsInterval: NodeJS.Timeout | undefined;
+
+const startQueueMetrics = () => {
+  if (queueMetricsInterval) return;
+  pollQueueMetrics();
+  queueMetricsInterval = setInterval(
+    pollQueueMetrics,
+    QUEUE_METRICS_INTERVAL_MS
+  ).unref();
+};
 
 let worker: Runner | undefined;
 let workerSemaphore = false;
@@ -165,6 +225,14 @@ export const getWorker = async (attempt = 0): Promise<Runner> => {
       Object.entries(taskList).map(([id, task]) => [id, withMetrics(id, task)])
     );
 
+    // Export a 0 sample for every task up front. increase() can't see a
+    // counter's first increment if the series didn't exist before it, so
+    // without this a task's first exhausted job after a restart would be
+    // invisible to alerting.
+    for (const id of Object.keys(taskList)) {
+      workerTaskExhaustedTotal.inc({ task_identifier: id }, 0);
+    }
+
     worker = await run({
       pgPool,
       taskList: instrumentedTaskList,
@@ -174,6 +242,8 @@ export const getWorker = async (attempt = 0): Promise<Runner> => {
       noHandleSignals: true,
       pollInterval: 1000
     });
+
+    startQueueMetrics();
 
     return worker;
   }
