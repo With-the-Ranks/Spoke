@@ -2,15 +2,399 @@
 #
 # Format: Grafana v1 provisioning (https://grafana.com/docs/grafana/latest/alerting/set-up/provision-alerting-resources/file-provisioning/)
 #
-# This file is the human-readable source of truth for all Spoke alert rules.
-# Use apply.sh to push these rules to Grafana Cloud via the HTTP API.
+# This file is the single source of truth for all Spoke alert rules.
+# apply.sh renders it (via render-rules.py) and pushes it to Grafana Cloud.
 #
-# Datasource: replace __PROMETHEUS_DS_UID__ with the UID of your GMP Prometheus
-# datasource in Grafana Cloud (apply.sh fetches this automatically).
+# Datasource: __PROMETHEUS_DS_UID__ is replaced with the UID of the Prometheus
+# datasource at apply time.
+#
+# Design principles
+# -----------------
+# 1. Alert on symptoms users feel (sends failing, sends slow, queues backed up),
+#    not on every individual error.
+# 2. Every ratio-based rule has a volume floor, so a handful of messages from
+#    one small org can't produce a scary-looking percentage.
+# 3. Worker failures only alert when a job has exhausted its retries, or when a
+#    task is failing broadly. graphile-worker retries failed jobs up to 25
+#    times with backoff, so "any error > 0" fired on every retry of a single
+#    bad job.
+# 4. severity=critical pages on-call; severity=warning goes to Slack only.
+#    Warnings use keepFiringFor so a borderline condition doesn't flap
+#    firing → resolved → firing and re-notify every few minutes.
+# 5. Every query groups by environment so staging and production series are
+#    never summed together.
+#
+# Tuning: thresholds marked TUNE are starting points. Adjust them after a week
+# of watching the matching panels.
 
 apiVersion: 1
 
 groups:
+  # ---------------------------------------------------------------------------
+  # SMS — the core texting path
+  # ---------------------------------------------------------------------------
+  - orgId: 1
+    name: spoke-sms
+    folder: Spoke
+    interval: 1m
+    rules:
+      - uid: spoke-sms-errors
+        title: "SMS Send Error Rate High"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # Volume floor: at least 1 msg/s (60/min) platform-wide over the
+              # last 10 minutes. TUNE. The old floor was 1 msg/min, which a
+              # single small org could cross on its own.
+              expr: >
+                (
+                  sum by (environment) (rate(spoke_sms_send_total{status="error"}[10m]))
+                  /
+                  sum by (environment) (rate(spoke_sms_send_total[10m]))
+                )
+                and
+                sum by (environment) (rate(spoke_sms_send_total[10m])) > 1
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.05]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        missingSeriesEvalsToResolve: 1
+        keepFiringFor: 0s
+        for: 5m
+        labels:
+          severity: critical
+          team: eng
+        annotations:
+          summary: "SMS send error rate above 5%"
+          description: >
+            {{ humanizePercentage $values.A.Value }} of SMS sends are failing over the last
+            10 minutes. Check the Switchboard/Twilio/Nexmo status page and outbound
+            webhook logs, and the "SMS volume by organization" panel for a sudden sender.
+
+      - uid: spoke-sms-latency
+        title: "SMS Send Latency High"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # p95 time for Spoke to hand a message to the provider. This rises
+              # before errors do when a large send saturates the provider or DB.
+              # Volume floor 0.5 msg/s keeps a few slow sends from tripping it.
+              expr: >
+                histogram_quantile(
+                  0.95,
+                  sum by (environment, le) (rate(spoke_sms_send_duration_seconds_bucket[5m]))
+                )
+                and
+                sum by (environment) (rate(spoke_sms_send_duration_seconds_count[5m])) > 0.5
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [5] # seconds. TUNE.
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        missingSeriesEvalsToResolve: 1
+        keepFiringFor: 0s
+        for: 5m
+        labels:
+          severity: critical
+          team: eng
+        annotations:
+          summary: "SMS sends are slow (p95 above 5 s)"
+          description: >
+            The 95th-percentile time to hand a message to the SMS provider is
+            {{ humanizeDuration $values.A.Value }} over the last 5 minutes. Texting is
+            backing up. Check for an organization sending unusual volume
+            (SMS Volume Spike alert), DB pool saturation, and provider status.
+
+      - uid: spoke-sms-org-volume-spike
+        title: "SMS Volume Spike"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 3900
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # Per organization: fires when an org is sending more than
+              # 1000 msgs/min (TUNE) AND at least 5x its own rate over the
+              # previous hour. The `or ... * 0` fills in a 0 baseline for orgs
+              # with no traffic in the previous hour, so a cold start counts as
+              # a spike. Value is the org's current msgs/min.
+              expr: >
+                (
+                  sum by (environment, organization_id) (rate(spoke_sms_send_requests_total[5m])) * 60
+                  > 1000
+                )
+                and on (environment, organization_id)
+                (
+                  sum by (environment, organization_id) (rate(spoke_sms_send_requests_total[5m]))
+                  >
+                  5 * (
+                    sum by (environment, organization_id) (rate(spoke_sms_send_requests_total[1h] offset 5m))
+                    or
+                    sum by (environment, organization_id) (rate(spoke_sms_send_requests_total[5m])) * 0
+                  )
+                )
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 3900
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        missingSeriesEvalsToResolve: 1
+        keepFiringFor: 15m
+        for: 5m
+        labels:
+          severity: warning
+          team: eng
+        annotations:
+          summary: "Organization {{ $labels.organization_id }} is sending unusual SMS volume"
+          description: >
+            Organization {{ $labels.organization_id }} is sending
+            {{ printf "%.0f" $values.A.Value }} messages/min, more than 5x its rate over the
+            previous hour. This is informational unless SMS Send Latency or Error Rate
+            alerts are also firing.
+
+  # ---------------------------------------------------------------------------
+  # Worker
+  # ---------------------------------------------------------------------------
+  - orgId: 1
+    name: spoke-worker
+    folder: Spoke
+    interval: 1m
+    rules:
+      - uid: spoke-worker-exhausted
+        title: "Graphile Worker Jobs Failed Permanently"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # Only jobs that failed on their final attempt. Retried failures
+              # are expected and are not counted here. round() hides
+              # increase()'s extrapolation (e.g. "1.1111 failures").
+              expr: >
+                round(
+                  sum by (environment, task_identifier) (
+                    increase(worker_task_exhausted_total[15m])
+                  )
+                )
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        missingSeriesEvalsToResolve: 1
+        keepFiringFor: 15m
+        for: 0s
+        labels:
+          severity: warning
+          team: eng
+        annotations:
+          summary: "{{ $labels.task_identifier }} jobs failed after all retries"
+          description: >
+            {{ printf "%.0f" $values.A.Value }} "{{ $labels.task_identifier }}" job(s) failed on
+            their final attempt in the last 15 minutes and will not be retried. Check worker
+            logs and graphile_worker.jobs (last_error) for the task.
+
+      - uid: spoke-worker-error-ratio
+        title: "Graphile Worker Task Failing Broadly"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # Catches systemic breakage (bad deploy, external API down) while
+              # jobs are still retrying: more than 25% of runs failing AND more
+              # than 10 failures in 15 minutes for the same task. TUNE.
+              expr: >
+                (
+                  sum by (environment, task_identifier) (increase(worker_task_total{status="error"}[15m]))
+                  /
+                  sum by (environment, task_identifier) (increase(worker_task_total[15m]))
+                )
+                and on (environment, task_identifier)
+                sum by (environment, task_identifier) (increase(worker_task_total{status="error"}[15m])) > 10
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.25]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        missingSeriesEvalsToResolve: 1
+        keepFiringFor: 15m
+        for: 10m
+        labels:
+          severity: warning
+          team: eng
+        annotations:
+          summary: "{{ $labels.task_identifier }} is failing {{ humanizePercentage $values.A.Value }} of runs"
+          description: >
+            {{ humanizePercentage $values.A.Value }} of "{{ $labels.task_identifier }}" runs failed
+            over the last 15 minutes. Jobs are still retrying, but something systemic (a deploy,
+            an external API, credentials) is likely broken. Check worker logs.
+
+      - uid: spoke-worker-queue-lag
+        title: "Graphile Worker Queue Backed Up"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # Every worker pod reports the same global value, so use max().
+              expr: >
+                max by (environment, task_identifier) (worker_queue_oldest_ready_age_seconds)
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [600] # seconds. TUNE.
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        missingSeriesEvalsToResolve: 1
+        keepFiringFor: 10m
+        for: 5m
+        labels:
+          severity: warning
+          team: eng
+        annotations:
+          summary: "{{ $labels.task_identifier }} jobs are waiting over 10 minutes to run"
+          description: >
+            The oldest runnable "{{ $labels.task_identifier }}" job has been waiting
+            {{ humanizeDuration $values.A.Value }}. Workers aren't keeping up; check
+            worker_queue_ready_jobs, WORKER_CONCURRENCY, and whether one organization
+            queued a large batch.
+
   # ---------------------------------------------------------------------------
   # HTTP
   # ---------------------------------------------------------------------------
@@ -29,10 +413,16 @@ groups:
               to: 0
             datasourceUid: __PROMETHEUS_DS_UID__
             model:
+              # Volume floor 1 req/s: overnight, a few 5xx out of a few dozen
+              # requests is not an incident.
               expr: >
-                sum(rate(http_requests_total{status_code=~"5.."}[5m]))
-                /
-                sum(rate(http_requests_total[5m]))
+                (
+                  sum by (environment) (rate(http_requests_total{status_code=~"5.."}[5m]))
+                  /
+                  sum by (environment) (rate(http_requests_total[5m]))
+                )
+                and
+                sum by (environment) (rate(http_requests_total[5m])) > 1
               instant: true
               refId: A
           - refId: B
@@ -66,7 +456,7 @@ groups:
         annotations:
           summary: "HTTP 5xx error rate above 5%"
           description: >
-            The HTTP 5xx error rate is {{ $values.A.Value | humanizePercentage }} over the last
+            The HTTP 5xx error rate is {{ humanizePercentage $values.A.Value }} over the last
             5 minutes. Investigate application logs and recent deployments.
 
   # ---------------------------------------------------------------------------
@@ -83,20 +473,24 @@ groups:
         data:
           - refId: A
             relativeTimeRange:
-              from: 300
+              from: 600
               to: 0
             datasourceUid: __PROMETHEUS_DS_UID__
             model:
+              # Volume floor 0.5 req/s: a p95 over a handful of requests is
+              # just the slowest request.
               expr: >
                 histogram_quantile(
                   0.95,
-                  sum(rate(graphql_request_duration_seconds_bucket[5m])) by (le)
+                  sum by (environment, le) (rate(graphql_request_duration_seconds_bucket[10m]))
                 )
+                and
+                sum by (environment) (rate(graphql_request_duration_seconds_count[10m])) > 0.5
               instant: true
               refId: A
           - refId: B
             relativeTimeRange:
-              from: 300
+              from: 600
               to: 0
             datasourceUid: "-100"
             model:
@@ -118,137 +512,15 @@ groups:
         execErrState: OK
         missingSeriesEvalsToResolve: 1
         keepFiringFor: 0s
-        for: 5m
+        for: 10m
         labels:
           severity: critical
           team: eng
         annotations:
           summary: "GraphQL P95 latency above 2 s"
           description: >
-            The 95th-percentile GraphQL response time is {{ $values.A.Value | humanizeDuration }}
-            over the last 5 minutes. Check slow resolvers and database query times.
-
-  # ---------------------------------------------------------------------------
-  # SMS
-  # ---------------------------------------------------------------------------
-  - orgId: 1
-    name: spoke-sms
-    folder: Spoke
-    interval: 1m
-    rules:
-      - uid: spoke-sms-errors
-        title: "SMS Send Error Rate High"
-        condition: B
-        data:
-          - refId: A
-            relativeTimeRange:
-              from: 300
-              to: 0
-            datasourceUid: __PROMETHEUS_DS_UID__
-            model:
-              # Only fire when there is meaningful send volume (> 1 msg/min)
-              # to avoid spurious alerts during quiet periods.
-              expr: >
-                (
-                  sum(rate(spoke_sms_send_total{status="error"}[5m]))
-                  /
-                  sum(rate(spoke_sms_send_total[5m]))
-                ) and sum(rate(spoke_sms_send_total[5m])) > 0.016
-              instant: true
-              refId: A
-          - refId: B
-            relativeTimeRange:
-              from: 300
-              to: 0
-            datasourceUid: "-100"
-            model:
-              type: threshold
-              refId: B
-              expression: A
-              conditions:
-                - evaluator:
-                    type: gt
-                    params: [0.05]
-                  operator:
-                    type: and
-                  query:
-                    params: [A]
-                  reducer:
-                    type: last
-                  type: query
-        noDataState: OK
-        execErrState: OK
-        missingSeriesEvalsToResolve: 1
-        keepFiringFor: 0s
-        for: 5m
-        labels:
-          severity: critical
-          team: eng
-        annotations:
-          summary: "SMS send error rate above 5%"
-          description: >
-            {{ $values.A.Value | humanizePercentage }} of SMS sends are failing over the last
-            5 minutes. Check the Switchboard/Twilio/Nexmo status page and outbound
-            webhook logs.
-
-  # ---------------------------------------------------------------------------
-  # Worker
-  # ---------------------------------------------------------------------------
-  - orgId: 1
-    name: spoke-worker
-    folder: Spoke
-    interval: 1m
-    rules:
-      - uid: spoke-worker-fail
-        title: "Graphile Worker Task Failures"
-        condition: B
-        data:
-          - refId: A
-            relativeTimeRange:
-              from: 300
-              to: 0
-            datasourceUid: __PROMETHEUS_DS_UID__
-            model:
-              expr: >
-                sum by (task_identifier) (
-                  increase(worker_task_total{status="error"}[5m])
-                )
-              instant: true
-              refId: A
-          - refId: B
-            relativeTimeRange:
-              from: 300
-              to: 0
-            datasourceUid: "-100"
-            model:
-              type: threshold
-              refId: B
-              expression: A
-              conditions:
-                - evaluator:
-                    type: gt
-                    params: [0]
-                  operator:
-                    type: and
-                  query:
-                    params: [A]
-                  reducer:
-                    type: last
-                  type: query
-        noDataState: OK
-        execErrState: OK
-        missingSeriesEvalsToResolve: 1
-        keepFiringFor: 0s
-        for: 5m
-        labels:
-          severity: warning
-          team: eng
-        annotations:
-          summary: "Graphile Worker task failures detected"
-          description: >
-            Task "{{ $labels.task_identifier }}" has failed {{ $values.A.Value }} time(s) in the
-            last 5 minutes. Check worker logs and the graphile_worker.jobs table for
-            error details.
+            The 95th-percentile GraphQL response time is {{ humanizeDuration $values.A.Value }}
+            over the last 10 minutes. Check slow resolvers and database query times.
 
   # ---------------------------------------------------------------------------
   # Database
@@ -258,8 +530,8 @@ groups:
     folder: Spoke
     interval: 1m
     rules:
-      - uid: spoke-db-pool
-        title: "DB Connection Pool Saturation High"
+      - uid: spoke-db-pool-waiting
+        title: "DB Connection Pool Exhausted"
         condition: B
         data:
           - refId: A
@@ -268,12 +540,12 @@ groups:
               to: 0
             datasourceUid: __PROMETHEUS_DS_UID__
             model:
+              # Queries waiting for a connection, averaged over 5 minutes, on
+              # the worst pod. A busy pool is fine; queries queueing for a
+              # connection is what makes requests and sends slow.
               expr: >
-                sum by (db) (db_pool_connections{state="active"})
-                /
-                (
-                  sum by (db) (db_pool_connections{state="active"})
-                  + sum by (db) (db_pool_connections{state="idle"})
+                max by (environment, db) (
+                  avg_over_time(db_pool_connections{state="pending"}[5m])
                 )
               instant: true
               refId: A
@@ -289,7 +561,7 @@ groups:
               conditions:
                 - evaluator:
                     type: gt
-                    params: [0.80]
+                    params: [1] # TUNE.
                   operator:
                     type: and
                   query:
@@ -306,8 +578,8 @@ groups:
           severity: critical
           team: eng
         annotations:
-          summary: "DB connection pool above 80% utilized"
+          summary: "Queries are waiting for {{ $labels.db }} DB connections"
           description: >
-            The {{ $labels.db }} Postgres connection pool is {{ $values.A.Value | humanizePercentage }}
-            utilized for the last 5 minutes. Consider increasing DB_MAX_POOL or
-            investigating long-running queries.
+            On average {{ printf "%.1f" $values.A.Value }} queries have been waiting for a
+            {{ $labels.db }} Postgres connection over the last 5 minutes. Consider increasing
+            DB_MAX_POOL or investigating long-running queries.

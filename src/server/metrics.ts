@@ -59,6 +59,27 @@ export const smsSendTotal = new Counter({
   registers: [registry]
 });
 
+// Recorded once per outbound message at the provider-agnostic choke point in
+// send-message.ts. organization_id lets alerts name the org behind a volume
+// spike; keep it off the histogram below to bound cardinality.
+export const smsSendRequestsTotal = new Counter({
+  name: "spoke_sms_send_requests_total",
+  help: "Outbound messages handed to an SMS provider, by organization",
+  labelNames: ["organization_id", "provider"],
+  registers: [registry]
+});
+
+// Wall-clock time of the provider sendMessage call (including Spoke's own
+// lookups and DB writes). Rising latency is the earliest sign that sending is
+// backing up under load.
+export const smsSendDuration = new Histogram({
+  name: "spoke_sms_send_duration_seconds",
+  help: "Duration of outbound SMS provider send calls in seconds",
+  labelNames: ["provider"],
+  buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+  registers: [registry]
+});
+
 // --- Auth metrics ---
 
 export const authAttemptsTotal = new Counter({
@@ -82,6 +103,32 @@ export const workerTaskTotal = new Counter({
   name: "worker_task_total",
   help: "Total number of Graphile Worker task executions",
   labelNames: ["task_identifier", "status"],
+  registers: [registry]
+});
+
+// Failures on a job's final attempt. Unlike worker_task_total{status="error"},
+// this ignores failures graphile-worker will retry, so one flaky job does not
+// count up to 25 times.
+export const workerTaskExhaustedTotal = new Counter({
+  name: "worker_task_exhausted_total",
+  help: "Graphile Worker jobs that failed on their final attempt",
+  labelNames: ["task_identifier"],
+  registers: [registry]
+});
+
+// Queue backlog, polled from graphile_worker.jobs. Every worker pod reports the
+// same global values, so aggregate with max(), not sum().
+export const workerQueueReadyJobs = new Gauge({
+  name: "worker_queue_ready_jobs",
+  help: "Jobs that are due to run but not yet picked up by a worker",
+  labelNames: ["task_identifier"],
+  registers: [registry]
+});
+
+export const workerQueueOldestReadyAgeSeconds = new Gauge({
+  name: "worker_queue_oldest_ready_age_seconds",
+  help: "Seconds the oldest due-but-unstarted job has been waiting",
+  labelNames: ["task_identifier"],
   registers: [registry]
 });
 
