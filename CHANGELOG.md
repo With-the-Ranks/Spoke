@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [11.3.1](https://github.com/With-the-Ranks/spoke/compare/v11.3.0...v11.3.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* update Grafana alerting rules ([#280](https://github.com/With-the-Ranks/spoke/issues/280)) ([0ea857d](https://github.com/With-the-Ranks/spoke/commit/0ea857d61dfb16b2728271ec00cfcba017e10f0f))
+
 ## [11.3.0](https://github.com/With-the-Ranks/spoke/compare/v11.3.0-rc.0...v11.3.0) (2026-11-29)
 
 
