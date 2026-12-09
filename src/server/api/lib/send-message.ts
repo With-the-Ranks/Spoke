@@ -12,6 +12,7 @@ import { hasRole } from "../../../lib/permissions";
 import { isNowBetween } from "../../../lib/timezones";
 import { getSendBeforeUtc } from "../../../lib/tz-helpers";
 import { eventBus, EventType } from "../../event-bus";
+import { smsSendDuration, smsSendRequestsTotal } from "../../metrics";
 import { r } from "../../models";
 import {
   ContactOptedOutError,
@@ -331,7 +332,18 @@ export const sendMessage = async (
 
   // Send message after we are sure messageInstance has been persisted
   const service = serviceMap[service_type];
-  service.sendMessage(toInsert, record.organization_id);
+  const provider = String(service_type);
+  smsSendRequestsTotal.inc({
+    organization_id: String(record.organization_id),
+    provider
+  });
+  const endSendTimer = smsSendDuration.startTimer({ provider });
+  // Not awaited: the send still runs in the background as before (rejections
+  // still reach the process-level unhandledRejection logger); the timer only
+  // observes how long it takes.
+  Promise.resolve(
+    service.sendMessage(toInsert, record.organization_id)
+  ).finally(endSendTimer);
 
   return contactUpdateResult;
 };
