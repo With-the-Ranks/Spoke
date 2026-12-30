@@ -583,3 +583,57 @@ groups:
             On average {{ printf "%.1f" $values.A.Value }} queries have been waiting for a
             {{ $labels.db }} Postgres connection over the last 5 minutes. Consider increasing
             DB_MAX_POOL or investigating long-running queries.
+
+      - uid: spoke-db-disk-usage
+        title: "Database Disk Over 85% Full"
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __PROMETHEUS_DS_UID__
+            model:
+              # Covers every Postgres cluster (Spoke, Switchboard, staging).
+              # Metrics come from Alloy in the production namespace (spoke-infra).
+              expr: >
+                max by (environment, namespace, persistentvolumeclaim) (
+                  kubelet_volume_stats_used_bytes{persistentvolumeclaim=~"pgdata-.*"}
+                  /
+                  kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=~"pgdata-.*"}
+                )
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: "-100"
+            model:
+              type: threshold
+              refId: B
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0.85]
+                  operator:
+                    type: and
+                  query:
+                    params: [A]
+                  reducer:
+                    type: last
+                  type: query
+        noDataState: OK
+        execErrState: OK
+        keepFiringFor: 10m
+        for: 15m
+        labels:
+          severity: warning
+          team: eng
+        annotations:
+          summary: "{{ $labels.persistentvolumeclaim }} is over 85% full"
+          description: >
+            {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} is
+            {{ humanizePercentage $values.A.Value }} full. Check for retained WAL and database
+            growth. To grow it, raise volume_size for the cluster in spoke-infra.
