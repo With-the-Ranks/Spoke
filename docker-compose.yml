@@ -1,13 +1,13 @@
 services:
   postgres:
-    image: postgres:15
+    image: postgres:18
     restart: always
     environment:
       POSTGRES_DB: spokedev
       POSTGRES_PASSWORD: spoke
       POSTGRES_USER: spoke
     volumes:
-      - postgres:/var/lib/postgresql/data
+      - postgres18:/var/lib/postgresql
     ports:
       - 15432:5432
   app:
@@ -27,5 +27,5 @@ services:
     volumes:
       - ./.env:/Spoke/.env
 volumes:
-  postgres:
+  postgres18:
     external: false
